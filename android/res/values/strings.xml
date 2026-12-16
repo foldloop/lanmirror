@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">LanMirror 局域投屏</string>
+    <string name="accessibility_description">接收电脑端操作并控制手机屏幕</string>
+</resources>

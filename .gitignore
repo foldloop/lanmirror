@@ -1,0 +1,10 @@
+tools/
+logs/
+dist/
+android/build/
+*.keystore
+*.jks
+lanmirror.ini
+*.apk
+*.exe
+__pycache__/
