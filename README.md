@@ -2,6 +2,8 @@
 
 局域网手机投屏 + 电脑操控手机，目标是两端都低占用。
 
+**直接下载使用（不用编译）**：到 [Releases](https://github.com/foldloop/lanmirror/releases/latest) 下载 `lanmirror.apk`（手机）和 `lanmirror.exe`（电脑），照下面「使用」三步走。
+
 - **手机端（Android APK）**：MediaProjection 抓屏，VirtualDisplay 直接喂 MediaCodec 硬件 H.264 编码（零拷贝，不碰 Bitmap）；无障碍服务执行点击、拖拽、滑动、返回/主页、文字粘贴。无需 root、无需 ADB。
 - **电脑端（Windows 单文件 exe）**：Win32 + Media Foundation 硬件解码 + D3D11 渲染，只依赖 Windows 系统 DLL，无第三方库。
 - **协议**：单条 TCP 连接（手机监听 27183），IP + 6 位配对码连接，三档画质（eco / balanced / smooth）。详见 [SPEC.md](SPEC.md)。
