@@ -4,6 +4,8 @@
 #include "protocol.h"
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <d3d11.h>
@@ -18,6 +20,22 @@ struct LetterboxRect {
     int y = 0;
     int w = 0;
     int h = 0;
+};
+
+struct OverlayMarker {
+    double x = 0.0;
+    double y = 0.0;
+    std::string label;
+    bool selected = false;
+    bool pending = false;
+};
+
+struct OverlayState {
+    bool enabled = false;
+    double joy_cx = 0.18;
+    double joy_cy = 0.72;
+    double joy_radius = 0.12;
+    std::vector<OverlayMarker> markers;
 };
 
 LetterboxRect ComputeLetterboxRect(int win_w, int win_h, int content_w, int content_h);
@@ -42,6 +60,8 @@ public:
     bool Resize(int client_w, int client_h);
     bool UploadFrame(const DecodedFrame& frame);
     void ClearFrame();
+    void SetOverlay(OverlayState state);
+    void ClearOverlay();
     bool Render(int aspect_w, int aspect_h);
 
     LetterboxRect CurrentLetterbox(int aspect_w, int aspect_h) const;
@@ -64,6 +84,9 @@ private:
     bool CreateNv12Srvs(ID3D11Texture2D* tex,
                         ComPtr<ID3D11ShaderResourceView>& out_y,
                         ComPtr<ID3D11ShaderResourceView>& out_uv);
+    bool EnsureOverlayResources();
+    bool BuildFontAtlas();
+    void RenderOverlay(const LetterboxRect& lb);
 
     HWND hwnd_ = nullptr;
     int win_w_ = 0;
@@ -73,6 +96,8 @@ private:
     bool has_frame_ = false;
     bool supports_nv12_srv_ = false;
     bool device_lost_ = false;
+    bool overlay_init_failed_ = false;
+    OverlayState overlay_;
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
@@ -92,6 +117,17 @@ private:
     ComPtr<IMFSample> bound_hw_sample_;
     ComPtr<ID3D11ShaderResourceView> srv_y_;
     ComPtr<ID3D11ShaderResourceView> srv_uv_;
+
+    ComPtr<ID3D11VertexShader> overlay_vs_;
+    ComPtr<ID3D11PixelShader> overlay_color_ps_;
+    ComPtr<ID3D11PixelShader> overlay_text_ps_;
+    ComPtr<ID3D11InputLayout> overlay_il_;
+    ComPtr<ID3D11BlendState> overlay_blend_;
+    ComPtr<ID3D11Buffer> overlay_vb_;
+    ComPtr<ID3D11Texture2D> font_tex_;
+    ComPtr<ID3D11ShaderResourceView> font_srv_;
+    int font_glyph_w_[96]{};
+    int font_line_h_ = 20;
 };
 
 #endif // _WIN32

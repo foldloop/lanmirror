@@ -42,6 +42,15 @@
 - 0x21 SET_PROFILE（PC->手机，JSON）{"profile":"eco|balanced|smooth"}
 - 0x22 REQUEST_KEYFRAME（PC->手机，无 payload）
 - 0x30 PING / 0x31 PONG：payload 8 字节，PONG 原样回 PING 的 payload
+- 0x12 AUDIO_FRAME（手机->PC）：PCM s16le 立体声 48000Hz，payload 为原始采样，
+  每包约 10ms（1920 字节）；timestamp_us 为采集时刻。手机用
+  AudioPlaybackCapture（与投屏同一 MediaProjection 授权，API 29+），
+  禁止内录的 App 无声属系统限制。PC 用 WASAPI 共享模式低延迟播放，
+  积压超过约 100ms 丢弃旧音频保延迟。HELLO_OK 加 "audio":true 表示有音频。
+- 自动连接（v0.3）：手机用 NSD 广播 _lanmirror._tcp（端口 27183，TXT 带设备名）；
+  PC 发现后列出设备。首次配对输码成功后手机在 HELLO_OK 下发 token，
+  PC 存 lanmirror.ini，之后 HELLO 带 {"token":"..."} 免输码；
+  token 失效/手机重置后回退输码。断线后 PC 自动重连（退避 1/2/4s 上限）。
 
 规则：
 - 推流开始、旋转、切档后，手机必须先发 VIDEO_CONFIG，再发关键帧。
@@ -100,11 +109,14 @@ KEY_LOW_LATENCY=1（API 30+）、KEY_PRIORITY=0（实时）、I 帧间隔 2 秒�
 - 断线弹窗提示并回到连接界面。命令行参数 lanmirror.exe <ip> <code> 可直连。
 - 游戏模式（v0.2）：F9 开关，标题栏显示 [游戏模式]。开启后键鼠映射为多点触控：
   WASD = 虚拟摇杆（id 1，中心与半径可配，按住方向拖拽、松开回中抬起，
-  斜向组合）；映射键（默认 Space/J/K/L/U/I 等）按下 = 在配置坐标 stroke_start、
-  松开 = stroke_end（每键独立 id）；鼠标左键拖拽 = id 0 视角滑动（与摇杆并行）；
+  斜向组合）；映射键（默认示例 Space/J/K/L/U/I，按 F10 自定义，最多 8 个 id 2..9）
+  按下 = 在配置坐标 stroke_start、松开 = stroke_end（每键独立 id）；
+  鼠标左键拖拽 = id 0 视角滑动（与摇杆并行）；
   游戏模式下右键/中键/滚轮/字符输入停用（防误触），F9/Esc 退出并抬起所有手指。
-  映射配置存同目录 lanmirror-keys.ini，首次开启自动生成带注释的默认配置，
-  坐标为 0..1 归一化，用户改完重启 exe 生效。
+  F10 开关可视化按键编辑模式（标题栏显示 [按键编辑]，画面叠加显示标记与摇杆圈）：
+  左键点空白新建绑定并等待按键（支持字母/数字/符号/Space/Shift/Ctrl/Alt/XButton1/2，
+  W/A/S/D/F9/F10/F11/Esc 保留不可绑）、点标记改绑或拖拽移动、右键删除、
+  拖拽摇杆中心、滚轮调摇杆半径，所有变更立即写入同目录 lanmirror-keys.ini 并即时生效。
 
 ## Android 界面
 
@@ -125,7 +137,12 @@ KEY_LOW_LATENCY=1（API 30+）、KEY_PRIORITY=0（实时）、I 帧间隔 2 秒�
   链接 ws2_32 mfplat mf mfuuid d3d11 dxgi user32 gdi32 ole32 uuid。
   产物 dist/lanmirror.exe。
 
-## 非目标（MVP 不做）
+## 非目标
 
-音频、mDNS 自动发现、二维码配对、多点触控、Shizuku 增强、文件传输、
-剪贴板自动同步、公网连接、iOS。
+二维码配对、Shizuku 增强、文件传输、剪贴板自动同步、公网连接、iOS。
+（音频、mDNS 自动发现、多点触控已在 v0.2/v0.3 实现。）
+
+## 体积预算（LMF 2026-12-17）
+
+高质量优先，体积不再是首要指标，全部产物合计不超过 500 MB 即可（LMF 2026-12-17）。
+当前 v0.3：exe 约 1.09 MiB，APK 约 37 KiB。

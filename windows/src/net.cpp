@@ -56,7 +56,7 @@ NetClient::~NetClient() {
     Stop();
 }
 
-bool NetClient::Start(const std::string& ip, const std::string& code, NetCallbacks callbacks) {
+bool NetClient::Start(const std::string& ip, const std::string& code, const std::string& token, NetCallbacks callbacks) {
     Stop();
 
     callbacks_ = std::move(callbacks);
@@ -72,7 +72,7 @@ bool NetClient::Start(const std::string& ip, const std::string& code, NetCallbac
         writer_done_ = false;
     }
 
-    reader_thread_ = std::thread(&NetClient::ReaderLoop, this, ip, code);
+    reader_thread_ = std::thread(&NetClient::ReaderLoop, this, ip, code, token);
     return true;
 }
 
@@ -435,17 +435,18 @@ void NetClient::WriterLoop() {
     drain_cv_.notify_all();
 }
 
-void NetClient::ReaderLoop(std::string ip, std::string code) {
+void NetClient::ReaderLoop(std::string ip, std::string code, std::string token) {
     HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool com_inited = SUCCEEDED(com_hr);
 
     std::string disconnect_reason = "Connection closed.";
+    DisconnectKind disconnect_kind = DisconnectKind::ConnectFailed;
 
     std::string conn_err;
     SOCKET s = ConnectWithTimeout(ip, kDefaultPort, 5000, conn_err);
     if (s == INVALID_SOCKET) {
         if (!stop_requested_.load(std::memory_order_acquire) && callbacks_.on_disconnected) {
-            callbacks_.on_disconnected(conn_err);
+            callbacks_.on_disconnected(DisconnectKind::ConnectFailed, conn_err);
         }
         if (com_inited) CoUninitialize();
         return;
@@ -467,7 +468,12 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
     DWORD hs_timeo = 5000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&hs_timeo), sizeof(hs_timeo));
 
-    std::string hello_json = "{\"version\":1,\"name\":\"PC\",\"code\":\"" + JsonEscape(code) + "\"}";
+    std::string hello_json;
+    if (code.empty() && !token.empty()) {
+        hello_json = "{\"version\":1,\"name\":\"PC\",\"token\":\"" + JsonEscape(token) + "\"}";
+    } else {
+        hello_json = "{\"version\":1,\"name\":\"PC\",\"code\":\"" + JsonEscape(code) + "\"}";
+    }
     {
         uint8_t hdr_buf[kFrameHeaderBytes];
         FrameHeader hdr;
@@ -482,7 +488,7 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
             disconnect_reason = "Failed to send HELLO handshake.";
             CloseSocket();
             if (!stop_requested_.load(std::memory_order_acquire) && callbacks_.on_disconnected) {
-                callbacks_.on_disconnected(disconnect_reason);
+                callbacks_.on_disconnected(DisconnectKind::ConnectFailed, disconnect_reason);
             }
             if (com_inited) CoUninitialize();
             return;
@@ -498,10 +504,15 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
             if (!stop_requested_.load(std::memory_order_acquire)) {
                 int wsa_err = WSAGetLastError();
                 if (!handshake_done) {
-                    disconnect_reason = (wsa_err == WSAETIMEDOUT)
-                        ? "Handshake timed out."
-                        : "Connection closed during handshake (wrong pairing code or busy).";
+                    if (wsa_err == WSAETIMEDOUT) {
+                        disconnect_kind = DisconnectKind::ConnectFailed;
+                        disconnect_reason = "Handshake timed out.";
+                    } else {
+                        disconnect_kind = DisconnectKind::HandshakeRejected;
+                        disconnect_reason = "Connection closed during handshake (wrong pairing code/token or busy).";
+                    }
                 } else {
+                    disconnect_kind = DisconnectKind::StreamLost;
                     disconnect_reason = (wsa_err == WSAETIMEDOUT)
                         ? "Connection timed out (no data/PONG from phone)."
                         : "Disconnected from phone.";
@@ -512,6 +523,7 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
 
         FrameHeader hdr = DecodeFrameHeader(hdr_buf);
         if (hdr.payload_len > kMaxPayloadBytes) {
+            disconnect_kind = handshake_done ? DisconnectKind::StreamLost : DisconnectKind::HandshakeRejected;
             disconnect_reason = "Protocol error: frame payload exceeds 4 MiB limit.";
             break;
         }
@@ -520,6 +532,7 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
         if (hdr.payload_len > 0 && !RecvExact(s, payload.data(), hdr.payload_len)) {
             if (!stop_requested_.load(std::memory_order_acquire)) {
                 int wsa_err = WSAGetLastError();
+                disconnect_kind = handshake_done ? DisconnectKind::StreamLost : DisconnectKind::HandshakeRejected;
                 disconnect_reason = (wsa_err == WSAETIMEDOUT)
                     ? "Connection timed out while reading frame."
                     : "Connection lost while reading frame.";
@@ -537,6 +550,8 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
                 JsonGetInt(json, "height", info.height);
                 JsonGetString(json, "codec", info.codec);
                 JsonGetString(json, "profile", info.profile);
+                JsonGetBool(json, "audio", info.audio);
+                JsonGetString(json, "token", info.token);
                 if (info.device.empty()) info.device = "Android";
 
                 // 5-second recv timeout during streaming (PONG arrives every 1s).
@@ -544,6 +559,7 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
                 setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&stream_timeo), sizeof(stream_timeo));
 
                 handshake_done = true;
+                disconnect_kind = DisconnectKind::StreamLost;
                 connected_.store(true, std::memory_order_release);
                 writer_thread_ = std::thread(&NetClient::WriterLoop, this);
                 if (callbacks_.on_connected) {
@@ -555,9 +571,16 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
                 if (!JsonGetString(json, "message", msg) || msg.empty()) {
                     msg = "Server rejected connection.";
                 }
-                disconnect_reason = msg;
+                if (msg == "busy") {
+                    disconnect_kind = DisconnectKind::ConnectFailed;
+                    disconnect_reason = "Phone is busy (another client connected).";
+                } else {
+                    disconnect_kind = DisconnectKind::HandshakeRejected;
+                    disconnect_reason = msg;
+                }
                 break;
             } else {
+                disconnect_kind = DisconnectKind::HandshakeRejected;
                 disconnect_reason = "Unexpected packet before HELLO_OK.";
                 break;
             }
@@ -578,6 +601,12 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
                     callbacks_.on_video_frame(payload.data(), payload.size(), is_key, hdr.timestamp_us);
                 }
                 break;
+            case MsgType::AudioFrame:
+                rx_bytes_.fetch_add(hdr.payload_len, std::memory_order_relaxed);
+                if (callbacks_.on_audio_frame) {
+                    callbacks_.on_audio_frame(payload.data(), payload.size(), hdr.timestamp_us);
+                }
+                break;
             case MsgType::Pong:
                 if (payload.size() == 8) {
                     uint64_t sent_us = ReadU64BE(payload.data());
@@ -594,6 +623,7 @@ void NetClient::ReaderLoop(std::string ip, std::string code) {
                 if (!JsonGetString(json, "message", msg) || msg.empty()) {
                     msg = "Phone reported an error.";
                 }
+                disconnect_kind = DisconnectKind::StreamLost;
                 disconnect_reason = msg;
                 goto exit_loop;
             }
@@ -617,7 +647,7 @@ exit_loop:
     }
 
     if (!stop_requested_.load(std::memory_order_acquire) && callbacks_.on_disconnected) {
-        callbacks_.on_disconnected(disconnect_reason);
+        callbacks_.on_disconnected(disconnect_kind, disconnect_reason);
     }
 
     if (com_inited) {

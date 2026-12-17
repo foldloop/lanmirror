@@ -17,11 +17,19 @@
 
 namespace lanmirror {
 
+enum class DisconnectKind {
+    Normal,
+    ConnectFailed,
+    HandshakeRejected,
+    StreamLost,
+};
+
 struct NetCallbacks {
     std::function<void(const HelloInfo&)> on_connected;
-    std::function<void(const std::string&)> on_disconnected;
+    std::function<void(DisconnectKind, const std::string&)> on_disconnected;
     std::function<void(const uint8_t*, size_t)> on_video_config;
     std::function<void(const uint8_t*, size_t, bool, uint64_t)> on_video_frame;
+    std::function<void(const uint8_t*, size_t, uint64_t)> on_audio_frame;
 };
 
 class NetClient {
@@ -32,7 +40,7 @@ public:
     NetClient(const NetClient&) = delete;
     NetClient& operator=(const NetClient&) = delete;
 
-    bool Start(const std::string& ip, const std::string& code, NetCallbacks callbacks);
+    bool Start(const std::string& ip, const std::string& code, const std::string& token, NetCallbacks callbacks);
     void Stop();
 
     bool IsConnected() const { return connected_.load(std::memory_order_acquire); }
@@ -54,7 +62,7 @@ private:
         std::vector<uint8_t> payload;
     };
 
-    void ReaderLoop(std::string ip, std::string code);
+    void ReaderLoop(std::string ip, std::string code, std::string token);
     void WriterLoop();
     void EnqueuePacket(OutPacket pkt);
 

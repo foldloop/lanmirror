@@ -1,7 +1,9 @@
 #include "renderer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <vector>
 
 #ifdef _WIN32
 #include <d3d10.h>
@@ -111,6 +113,63 @@ float4 PSMain(VSOut inp) : SV_Target {
     return float4(saturate(float3(r, g, b)), 1.0f);
 }
 )";
+
+const char* kOverlayVSSrc = R"(
+struct VSIn {
+    float2 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR0;
+};
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR0;
+};
+VSOut OverlayVS(VSIn inp) {
+    VSOut o;
+    o.pos = float4(inp.pos, 0.0f, 1.0f);
+    o.uv  = inp.uv;
+    o.col = inp.col;
+    return o;
+}
+)";
+
+const char* kOverlayColorPSSrc = R"(
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR0;
+};
+float4 OverlayColorPS(VSOut inp) : SV_Target {
+    return inp.col;
+}
+)";
+
+const char* kOverlayTextPSSrc = R"(
+Texture2D texFont : register(t0);
+SamplerState sampLinear : register(s0);
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+    float4 col : COLOR0;
+};
+float4 OverlayTextPS(VSOut inp) : SV_Target {
+    float a = texFont.Sample(sampLinear, inp.uv).r;
+    return float4(inp.col.rgb, inp.col.a * a);
+}
+)";
+
+struct OverlayVertex {
+    float x, y;
+    float u, v;
+    float r, g, b, a;
+};
+
+constexpr size_t kMaxOverlayVerts = 8192;
+constexpr int kAtlasW = 512;
+constexpr int kAtlasH = 256;
+constexpr int kAtlasCell = 32;
+constexpr int kAtlasCols = 16;
 
 } // namespace
 
@@ -232,6 +291,16 @@ bool D3D11Renderer::InitDeviceResources(HWND hwnd, int client_w, int client_h) {
 }
 
 void D3D11Renderer::ReleaseDeviceResources(bool keep_dxgi_mgr) {
+    font_srv_.Reset();
+    font_tex_.Reset();
+    overlay_vb_.Reset();
+    overlay_blend_.Reset();
+    overlay_il_.Reset();
+    overlay_text_ps_.Reset();
+    overlay_color_ps_.Reset();
+    overlay_vs_.Reset();
+    overlay_init_failed_ = false;
+
     bound_hw_sample_.Reset();
     tex_nv12_.Reset();
     tex_y_.Reset();
@@ -626,6 +695,430 @@ void D3D11Renderer::ClearFrame() {
     }
 }
 
+void D3D11Renderer::SetOverlay(OverlayState state) {
+    overlay_ = std::move(state);
+}
+
+void D3D11Renderer::ClearOverlay() {
+    overlay_.enabled = false;
+    overlay_.markers.clear();
+}
+
+bool D3D11Renderer::BuildFontAtlas() {
+    HDC hdc = CreateCompatibleDC(nullptr);
+    if (!hdc) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kAtlasW;
+    bmi.bmiHeader.biHeight = -kAtlasH; // Top-down DIB
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        DeleteDC(hdc);
+        return false;
+    }
+
+    HFONT font = CreateFontW(
+        -19, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    if (!font) {
+        DeleteObject(dib);
+        DeleteDC(hdc);
+        return false;
+    }
+
+    HGDIOBJ old_bmp = SelectObject(hdc, dib);
+    HGDIOBJ old_font = SelectObject(hdc, font);
+
+    std::memset(bits, 0, static_cast<size_t>(kAtlasW) * kAtlasH * 4);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(255, 255, 255));
+
+    TEXTMETRICW tm{};
+    GetTextMetricsW(hdc, &tm);
+    font_line_h_ = std::clamp(static_cast<int>(tm.tmHeight), 12, kAtlasCell - 4);
+
+    for (int i = 0; i < 95; ++i) {
+        wchar_t ch = static_cast<wchar_t>(32 + i);
+        SIZE sz{};
+        GetTextExtentPoint32W(hdc, &ch, 1, &sz);
+        int col = i % kAtlasCols;
+        int row = i / kAtlasCols;
+        int px = col * kAtlasCell + 2;
+        int py = row * kAtlasCell + 2;
+        TextOutW(hdc, px, py, &ch, 1);
+        font_glyph_w_[i] = std::clamp(static_cast<int>(sz.cx), 4, kAtlasCell - 4);
+    }
+    font_glyph_w_[95] = font_glyph_w_[0];
+    GdiFlush();
+
+    std::vector<uint8_t> alpha(static_cast<size_t>(kAtlasW) * kAtlasH);
+    const uint8_t* src = static_cast<const uint8_t*>(bits);
+    for (int p = 0; p < kAtlasW * kAtlasH; ++p) {
+        uint32_t b = src[p * 4 + 0];
+        uint32_t g = src[p * 4 + 1];
+        uint32_t r = src[p * 4 + 2];
+        alpha[static_cast<size_t>(p)] = static_cast<uint8_t>((r + g * 2u + b) >> 2);
+    }
+
+    SelectObject(hdc, old_font);
+    SelectObject(hdc, old_bmp);
+    DeleteObject(font);
+    DeleteObject(dib);
+    DeleteDC(hdc);
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kAtlasW;
+    td.Height = kAtlasH;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = alpha.data();
+    init.SysMemPitch = kAtlasW;
+
+    HRESULT hr = device_->CreateTexture2D(&td, &init, &font_tex_);
+    if (FAILED(hr) || !font_tex_) {
+        MarkIfDeviceLost(hr);
+        return false;
+    }
+    hr = device_->CreateShaderResourceView(font_tex_.Get(), nullptr, &font_srv_);
+    if (FAILED(hr) || !font_srv_) {
+        MarkIfDeviceLost(hr);
+        font_tex_.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool D3D11Renderer::EnsureOverlayResources() {
+    if (overlay_vs_ && overlay_color_ps_ && overlay_text_ps_ &&
+        overlay_il_ && overlay_blend_ && overlay_vb_ && font_srv_) {
+        return true;
+    }
+    if (overlay_init_failed_ || !device_) return false;
+
+    HMODULE mod = LoadLibraryW(L"d3dcompiler_47.dll");
+    if (!mod) mod = LoadLibraryW(L"d3dcompiler_43.dll");
+    if (!mod) {
+        overlay_init_failed_ = true;
+        return false;
+    }
+    auto compile_fn = reinterpret_cast<FnD3DCompile>(GetProcAddress(mod, "D3DCompile"));
+    if (!compile_fn) {
+        FreeLibrary(mod);
+        overlay_init_failed_ = true;
+        return false;
+    }
+
+    ComPtr<ID3DBlob> vs_blob, ps_col_blob, ps_txt_blob, err_blob;
+    HRESULT hr = compile_fn(kOverlayVSSrc, std::strlen(kOverlayVSSrc),
+                            "overlay_vs.hlsl", nullptr, nullptr, "OverlayVS", "vs_4_0",
+                            0, 0, &vs_blob, &err_blob);
+    if (SUCCEEDED(hr) && vs_blob) {
+        err_blob.Reset();
+        hr = compile_fn(kOverlayColorPSSrc, std::strlen(kOverlayColorPSSrc),
+                        "overlay_col_ps.hlsl", nullptr, nullptr, "OverlayColorPS", "ps_4_0",
+                        0, 0, &ps_col_blob, &err_blob);
+    }
+    if (SUCCEEDED(hr) && ps_col_blob) {
+        err_blob.Reset();
+        hr = compile_fn(kOverlayTextPSSrc, std::strlen(kOverlayTextPSSrc),
+                        "overlay_txt_ps.hlsl", nullptr, nullptr, "OverlayTextPS", "ps_4_0",
+                        0, 0, &ps_txt_blob, &err_blob);
+    }
+    FreeLibrary(mod);
+    if (FAILED(hr) || !vs_blob || !ps_col_blob || !ps_txt_blob) {
+        overlay_init_failed_ = true;
+        return false;
+    }
+
+    if (FAILED(device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+                                           nullptr, &overlay_vs_)) ||
+        FAILED(device_->CreatePixelShader(ps_col_blob->GetBufferPointer(), ps_col_blob->GetBufferSize(),
+                                          nullptr, &overlay_color_ps_)) ||
+        FAILED(device_->CreatePixelShader(ps_txt_blob->GetBufferPointer(), ps_txt_blob->GetBufferSize(),
+                                          nullptr, &overlay_text_ps_))) {
+        overlay_init_failed_ = true;
+        return false;
+    }
+
+    const D3D11_INPUT_ELEMENT_DESC il_desc[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 0,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,       0, 8,  D3D11_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+    };
+    if (FAILED(device_->CreateInputLayout(il_desc, 3, vs_blob->GetBufferPointer(),
+                                          vs_blob->GetBufferSize(), &overlay_il_))) {
+        overlay_init_failed_ = true;
+        return false;
+    }
+
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(device_->CreateBlendState(&bd, &overlay_blend_))) {
+        overlay_init_failed_ = true;
+        return false;
+    }
+
+    D3D11_BUFFER_DESC vbd{};
+    vbd.ByteWidth = static_cast<UINT>(kMaxOverlayVerts * sizeof(OverlayVertex));
+    vbd.Usage = D3D11_USAGE_DYNAMIC;
+    vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+    vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(device_->CreateBuffer(&vbd, nullptr, &overlay_vb_))) {
+        overlay_init_failed_ = true;
+        return false;
+    }
+
+    if (!BuildFontAtlas()) {
+        overlay_init_failed_ = true;
+        return false;
+    }
+    return true;
+}
+
+void D3D11Renderer::RenderOverlay(const LetterboxRect& lb) {
+    if (!overlay_.enabled || lb.w <= 0 || lb.h <= 0) return;
+    if (!EnsureOverlayResources()) return;
+
+    const float lb_w = static_cast<float>(lb.w);
+    const float lb_h = static_cast<float>(lb.h);
+    auto to_ndc = [&](float px, float py) -> std::pair<float, float> {
+        return {(px / lb_w) * 2.0f - 1.0f, 1.0f - (py / lb_h) * 2.0f};
+    };
+
+    std::vector<OverlayVertex> col_v;
+    std::vector<OverlayVertex> txt_v;
+    col_v.reserve(2048);
+    txt_v.reserve(512);
+
+    auto push_tri = [&](std::vector<OverlayVertex>& dst,
+                        float x0, float y0, float u0, float v0,
+                        float x1, float y1, float u1, float v1,
+                        float x2, float y2, float u2, float v2,
+                        float r, float g, float b, float a) {
+        auto p0 = to_ndc(x0, y0);
+        auto p1 = to_ndc(x1, y1);
+        auto p2 = to_ndc(x2, y2);
+        dst.push_back({p0.first, p0.second, u0, v0, r, g, b, a});
+        dst.push_back({p1.first, p1.second, u1, v1, r, g, b, a});
+        dst.push_back({p2.first, p2.second, u2, v2, r, g, b, a});
+    };
+
+    auto add_rect = [&](float x, float y, float w, float h,
+                        float r, float g, float b, float a) {
+        push_tri(col_v, x, y, 0, 0, x + w, y, 0, 0, x + w, y + h, 0, 0, r, g, b, a);
+        push_tri(col_v, x, y, 0, 0, x + w, y + h, 0, 0, x, y + h, 0, 0, r, g, b, a);
+    };
+
+    auto add_line = [&](float x0, float y0, float x1, float y1, float thickness,
+                        float r, float g, float b, float a) {
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float len = std::hypot(dx, dy);
+        if (len < 0.001f) return;
+        float nx = (-dy / len) * (thickness * 0.5f);
+        float ny = (dx / len) * (thickness * 0.5f);
+        push_tri(col_v, x0 + nx, y0 + ny, 0, 0, x1 + nx, y1 + ny, 0, 0, x1 - nx, y1 - ny, 0, 0, r, g, b, a);
+        push_tri(col_v, x0 + nx, y0 + ny, 0, 0, x1 - nx, y1 - ny, 0, 0, x0 - nx, y0 - ny, 0, 0, r, g, b, a);
+    };
+
+    auto add_filled_ellipse = [&](float cx, float cy, float rx, float ry, int segs,
+                                  float r, float g, float b, float a) {
+        constexpr float kTwoPi = 6.28318530718f;
+        for (int i = 0; i < segs; ++i) {
+            float a0 = kTwoPi * static_cast<float>(i) / static_cast<float>(segs);
+            float a1 = kTwoPi * static_cast<float>(i + 1) / static_cast<float>(segs);
+            push_tri(col_v,
+                     cx, cy, 0, 0,
+                     cx + std::cos(a0) * rx, cy + std::sin(a0) * ry, 0, 0,
+                     cx + std::cos(a1) * rx, cy + std::sin(a1) * ry, 0, 0,
+                     r, g, b, a);
+        }
+    };
+
+    auto add_ring = [&](float cx, float cy, float rx_out, float ry_out, float thickness, int segs,
+                        float r, float g, float b, float a) {
+        constexpr float kTwoPi = 6.28318530718f;
+        float rx_in = std::max(0.5f, rx_out - thickness);
+        float ry_in = std::max(0.5f, ry_out - thickness);
+        for (int i = 0; i < segs; ++i) {
+            float a0 = kTwoPi * static_cast<float>(i) / static_cast<float>(segs);
+            float a1 = kTwoPi * static_cast<float>(i + 1) / static_cast<float>(segs);
+            float c0 = std::cos(a0), s0 = std::sin(a0);
+            float c1 = std::cos(a1), s1 = std::sin(a1);
+            float ox0 = cx + c0 * rx_out, oy0 = cy + s0 * ry_out;
+            float ix0 = cx + c0 * rx_in,  iy0 = cy + s0 * ry_in;
+            float ox1 = cx + c1 * rx_out, oy1 = cy + s1 * ry_out;
+            float ix1 = cx + c1 * rx_in,  iy1 = cy + s1 * ry_in;
+            push_tri(col_v, ox0, oy0, 0, 0, ox1, oy1, 0, 0, ix1, iy1, 0, 0, r, g, b, a);
+            push_tri(col_v, ox0, oy0, 0, 0, ix1, iy1, 0, 0, ix0, iy0, 0, 0, r, g, b, a);
+        }
+    };
+
+    auto measure_text = [&](const std::string& text) -> float {
+        float w = 0.0f;
+        for (unsigned char ch : text) {
+            int idx = (ch >= 32 && ch <= 126) ? (ch - 32) : 0;
+            w += static_cast<float>(font_glyph_w_[idx]);
+        }
+        return w;
+    };
+
+    auto add_text = [&](float cx, float cy, const std::string& text,
+                        float r, float g, float b, float a) {
+        if (text.empty()) return;
+        float total_w = measure_text(text);
+        float cur_x = cx - total_w * 0.5f;
+        float top_y = cy - static_cast<float>(font_line_h_) * 0.5f;
+        for (unsigned char ch : text) {
+            int idx = (ch >= 32 && ch <= 126) ? (ch - 32) : 0;
+            int col = idx % kAtlasCols;
+            int row = idx / kAtlasCols;
+            float gw = static_cast<float>(font_glyph_w_[idx]);
+            float gh = static_cast<float>(font_line_h_);
+            float u0 = static_cast<float>(col * kAtlasCell + 2) / static_cast<float>(kAtlasW);
+            float v0 = static_cast<float>(row * kAtlasCell + 2) / static_cast<float>(kAtlasH);
+            float u1 = static_cast<float>(col * kAtlasCell + 2 + font_glyph_w_[idx]) / static_cast<float>(kAtlasW);
+            float v1 = static_cast<float>(row * kAtlasCell + 2 + font_line_h_) / static_cast<float>(kAtlasH);
+            push_tri(txt_v, cur_x, top_y, u0, v0, cur_x + gw, top_y, u1, v0, cur_x + gw, top_y + gh, u1, v1, r, g, b, a);
+            push_tri(txt_v, cur_x, top_y, u0, v0, cur_x + gw, top_y + gh, u1, v1, cur_x, top_y + gh, u0, v1, r, g, b, a);
+            cur_x += gw;
+        }
+    };
+
+    // 1. Draw WASD joystick center + radius boundary.
+    {
+        float jx = static_cast<float>(overlay_.joy_cx * lb_w);
+        float jy = static_cast<float>(overlay_.joy_cy * lb_h);
+        float rx = std::max(26.0f, static_cast<float>(overlay_.joy_radius * lb_w));
+        float ry = std::max(26.0f, static_cast<float>(overlay_.joy_radius * lb_h));
+
+        add_filled_ellipse(jx, jy, rx, ry, 48, 0.0f, 0.78f, 1.0f, 0.12f);
+        add_ring(jx, jy, rx, ry, 2.5f, 48, 0.10f, 0.86f, 1.0f, 0.82f);
+        add_line(jx - rx, jy, jx + rx, jy, 1.2f, 0.25f, 0.88f, 1.0f, 0.30f);
+        add_line(jx, jy - ry, jx, jy + ry, 1.2f, 0.25f, 0.88f, 1.0f, 0.30f);
+
+        add_filled_ellipse(jx, jy, 24.0f, 24.0f, 32, 0.05f, 0.38f, 0.56f, 0.80f);
+        add_ring(jx, jy, 24.0f, 24.0f, 2.5f, 32, 0.45f, 0.94f, 1.0f, 0.95f);
+        add_text(jx, jy, "WASD", 0.96f, 0.99f, 1.0f, 1.0f);
+    }
+
+    // 2. Draw mapped key markers (and optional pending new-bind marker).
+    for (const auto& m : overlay_.markers) {
+        float mx = static_cast<float>(m.x * lb_w);
+        float my = static_cast<float>(m.y * lb_h);
+        float rad = 20.0f;
+
+        float br = 1.0f, bg = 0.78f, bb = 0.22f, ba = 0.95f;
+        float fr = 0.08f, fg = 0.10f, fb = 0.14f, fa = 0.74f;
+        if (m.pending) {
+            br = 0.35f; bg = 1.0f; bb = 0.55f; ba = 0.98f;
+            fr = 0.06f; fg = 0.28f; fb = 0.16f; fa = 0.78f;
+        } else if (m.selected) {
+            br = 0.30f; bg = 0.88f; bb = 1.0f; ba = 1.0f;
+            fr = 0.12f; fg = 0.30f; fb = 0.58f; fa = 0.84f;
+        }
+
+        if (m.selected || m.pending) {
+            add_ring(mx, my, rad + 5.0f, rad + 5.0f, 2.0f, 32, br, bg, bb, 0.55f);
+        }
+        add_filled_ellipse(mx, my, rad, rad, 32, fr, fg, fb, fa);
+        add_ring(mx, my, rad, rad, 2.5f, 32, br, bg, bb, ba);
+        add_filled_ellipse(mx, my, 2.5f, 2.5f, 12, br, bg, bb, 0.95f);
+
+        std::string lbl = m.label.empty() ? "?" : m.label;
+        float tw = measure_text(lbl);
+        if (tw > 28.0f) {
+            float pw = tw + 12.0f;
+            float ph = static_cast<float>(font_line_h_) + 6.0f;
+            float px = mx - pw * 0.5f;
+            float py = my - ph * 0.5f;
+            add_rect(px, py, pw, ph, fr, fg, fb, 0.88f);
+            add_line(px, py, px + pw, py, 1.5f, br, bg, bb, ba);
+            add_line(px, py + ph, px + pw, py + ph, 1.5f, br, bg, bb, ba);
+            add_line(px, py, px, py + ph, 1.5f, br, bg, bb, ba);
+            add_line(px + pw, py, px + pw, py + ph, 1.5f, br, bg, bb, ba);
+        }
+        add_text(mx, my, lbl, 0.98f, 0.98f, 0.98f, 1.0f);
+    }
+
+    size_t col_count = std::min(col_v.size(), kMaxOverlayVerts);
+    size_t txt_count = std::min(txt_v.size(), kMaxOverlayVerts - col_count);
+    size_t total_count = col_count + txt_count;
+    if (total_count == 0) return;
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = context_->Map(overlay_vb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr)) {
+        MarkIfDeviceLost(hr);
+        return;
+    }
+    auto* dst = static_cast<OverlayVertex*>(mapped.pData);
+    if (col_count > 0) {
+        std::memcpy(dst, col_v.data(), col_count * sizeof(OverlayVertex));
+    }
+    if (txt_count > 0) {
+        std::memcpy(dst + col_count, txt_v.data(), txt_count * sizeof(OverlayVertex));
+    }
+    context_->Unmap(overlay_vb_.Get(), 0);
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = static_cast<float>(lb.x);
+    vp.TopLeftY = static_cast<float>(lb.y);
+    vp.Width = lb_w;
+    vp.Height = lb_h;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    context_->RSSetViewports(1, &vp);
+    context_->RSSetState(rasterizer_.Get());
+
+    const float blend_factor[4] = {0, 0, 0, 0};
+    context_->OMSetBlendState(overlay_blend_.Get(), blend_factor, 0xFFFFFFFFu);
+    context_->IASetInputLayout(overlay_il_.Get());
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    UINT stride = sizeof(OverlayVertex);
+    UINT offset = 0;
+    ID3D11Buffer* vb = overlay_vb_.Get();
+    context_->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
+    context_->VSSetShader(overlay_vs_.Get(), nullptr, 0);
+
+    if (col_count > 0) {
+        context_->PSSetShader(overlay_color_ps_.Get(), nullptr, 0);
+        context_->Draw(static_cast<UINT>(col_count), 0);
+    }
+    if (txt_count > 0) {
+        ID3D11ShaderResourceView* font_srv = font_srv_.Get();
+        ID3D11SamplerState* samp = sampler_.Get();
+        context_->PSSetShader(overlay_text_ps_.Get(), nullptr, 0);
+        context_->PSSetSamplers(0, 1, &samp);
+        context_->PSSetShaderResources(0, 1, &font_srv);
+        context_->Draw(static_cast<UINT>(txt_count), static_cast<UINT>(col_count));
+        ID3D11ShaderResourceView* null_srv = nullptr;
+        context_->PSSetShaderResources(0, 1, &null_srv);
+    }
+    context_->OMSetBlendState(nullptr, blend_factor, 0xFFFFFFFFu);
+}
+
 LetterboxRect D3D11Renderer::CurrentLetterbox(int aspect_w, int aspect_h) const {
     int cw = (tex_w_ > 0 && has_frame_) ? tex_w_ : aspect_w;
     int ch = (tex_h_ > 0 && has_frame_) ? tex_h_ : aspect_h;
@@ -640,8 +1133,8 @@ bool D3D11Renderer::Render(int aspect_w, int aspect_h) {
     context_->OMSetRenderTargets(1, &rtv_ptr, nullptr);
     context_->ClearRenderTargetView(rtv_ptr, clear_black);
 
+    LetterboxRect lb = CurrentLetterbox(aspect_w, aspect_h);
     if (has_frame_ && srv_y_ && srv_uv_) {
-        LetterboxRect lb = CurrentLetterbox(aspect_w, aspect_h);
         if (lb.w > 0 && lb.h > 0) {
             D3D11_VIEWPORT vp{};
             vp.TopLeftX = static_cast<float>(lb.x);
@@ -669,6 +1162,10 @@ bool D3D11Renderer::Render(int aspect_w, int aspect_h) {
             ID3D11ShaderResourceView* null_srvs[2] = {nullptr, nullptr};
             context_->PSSetShaderResources(0, 2, null_srvs);
         }
+    }
+
+    if (overlay_.enabled) {
+        RenderOverlay(lb);
     }
 
     HRESULT hr = swap_chain_->Present(1, 0);

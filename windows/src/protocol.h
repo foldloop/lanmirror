@@ -32,6 +32,7 @@ enum class MsgType : uint8_t {
     Error = 0x03,
     VideoConfig = 0x10,
     VideoFrame = 0x11,
+    AudioFrame = 0x12,
     Control = 0x20,
     SetProfile = 0x21,
     RequestKeyframe = 0x22,
@@ -336,12 +337,34 @@ inline bool JsonGetInt(std::string_view json, std::string_view key, int& out) {
     return found;
 }
 
+inline bool JsonGetBool(std::string_view json, std::string_view key, bool& out) {
+    bool found = false;
+    detail::VisitTopLevelJsonObject(json, [&](std::string_view k, std::string_view raw_val) {
+        if (k == key) {
+            if (raw_val == "true") {
+                out = true;
+                found = true;
+                return false;
+            }
+            if (raw_val == "false") {
+                out = false;
+                found = true;
+                return false;
+            }
+        }
+        return true;
+    });
+    return found;
+}
+
 struct HelloInfo {
     std::string device;
     int width = 0;
     int height = 0;
     std::string codec;
     std::string profile;
+    bool audio = false;
+    std::string token;
 };
 
 #ifdef _WIN32
