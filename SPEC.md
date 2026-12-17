@@ -54,10 +54,15 @@
 - {"action":"tap","x":0.5,"y":0.5}
 - {"action":"long_press","x":0.5,"y":0.5,"durationMs":600}
 - {"action":"swipe","x1":0.5,"y1":0.8,"x2":0.5,"y2":0.3,"durationMs":300}
-- {"action":"stroke_start","x":0.5,"y":0.5} / {"action":"stroke_move","x":..,"y":..} /
-  {"action":"stroke_end","x":..,"y":..}
+- {"action":"stroke_start","id":0,"x":0.5,"y":0.5} /
+  {"action":"stroke_move","id":0,"x":..,"y":..} /
+  {"action":"stroke_end","id":0,"x":..,"y":..}
   用 GestureDescription.StrokeDescription.continueStroke 实现连续拖拽（willContinue）。
   move 节流：PC 端最多 60 次/秒合并发送。
+  多点触控（v0.2）：id 区分并行手指（0..9，缺省 0 向后兼容），多个 id 可同时
+  start/move/end；手机端把所有活跃手指合并进同一个 GestureDescription 分段
+  dispatch（每段约 16ms，续接从各手指上一段精确终点开始，等待期间的 move
+  按 id 合并为最新点；某 id end 时该手指 willContinue=false，其余继续）。
 - {"action":"global","name":"back|home|recents|notifications"}
 - {"action":"text","text":"要输入的文字"}：手机写剪贴板后对当前焦点节点
   ACTION_PASTE；无焦点节点时退化为仅写剪贴板。
@@ -93,6 +98,13 @@ KEY_LOW_LATENCY=1（API 30+）、KEY_PRIORITY=0（实时）、I 帧间隔 2 秒�
   解码输出只保留最新一帧，旧帧直接丢弃。
 - 标题栏显示：设备名、分辨率、fps、码率、往返延迟（PING 每秒一次）。
 - 断线弹窗提示并回到连接界面。命令行参数 lanmirror.exe <ip> <code> 可直连。
+- 游戏模式（v0.2）：F9 开关，标题栏显示 [游戏模式]。开启后键鼠映射为多点触控：
+  WASD = 虚拟摇杆（id 1，中心与半径可配，按住方向拖拽、松开回中抬起，
+  斜向组合）；映射键（默认 Space/J/K/L/U/I 等）按下 = 在配置坐标 stroke_start、
+  松开 = stroke_end（每键独立 id）；鼠标左键拖拽 = id 0 视角滑动（与摇杆并行）；
+  游戏模式下右键/中键/滚轮/字符输入停用（防误触），F9/Esc 退出并抬起所有手指。
+  映射配置存同目录 lanmirror-keys.ini，首次开启自动生成带注释的默认配置，
+  坐标为 0..1 归一化，用户改完重启 exe 生效。
 
 ## Android 界面
 

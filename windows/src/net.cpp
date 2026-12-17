@@ -69,6 +69,7 @@ bool NetClient::Start(const std::string& ip, const std::string& code, NetCallbac
         std::lock_guard<std::mutex> lk(send_mutex_);
         send_queue_.clear();
         writer_stop_ = false;
+        writer_done_ = false;
     }
 
     reader_thread_ = std::thread(&NetClient::ReaderLoop, this, ip, code);
@@ -76,14 +77,21 @@ bool NetClient::Start(const std::string& ip, const std::string& code, NetCallbac
 }
 
 void NetClient::Stop() {
+    bool was_connected = connected_.load(std::memory_order_acquire);
     stop_requested_.store(true, std::memory_order_release);
 
     {
-        std::lock_guard<std::mutex> lk(send_mutex_);
+        std::unique_lock<std::mutex> lk(send_mutex_);
         writer_stop_ = true;
+        send_cv_.notify_all();
+        space_cv_.notify_all();
+        if (was_connected) {
+            // Allow queued tail packets (e.g. stroke_end on WM_DESTROY) a brief flush window.
+            drain_cv_.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+                return writer_done_;
+            });
+        }
     }
-    send_cv_.notify_all();
-    space_cv_.notify_all();
 
     CloseSocket();
 
@@ -114,23 +122,51 @@ void NetClient::EnqueuePacket(OutPacket pkt) {
         std::unique_lock<std::mutex> lk(send_mutex_);
         if (writer_stop_) return;
 
+        // Coalesce queued droppable stroke_move packets per stroke_id without crossing
+        // non-droppable packets (stroke_start/stroke_end) for the same id.
+        if (pkt.droppable && pkt.type == MsgType::Control && pkt.stroke_id >= 0) {
+            for (auto it = send_queue_.rbegin(); it != send_queue_.rend(); ++it) {
+                if (it->type == MsgType::Control && it->stroke_id == pkt.stroke_id) {
+                    if (it->droppable) {
+                        *it = std::move(pkt);
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+
+        auto find_evictable = [&](bool prefer_ping_only) {
+            if (prefer_ping_only) {
+                for (auto it = send_queue_.begin(); it != send_queue_.end(); ++it) {
+                    if (it->droppable && it->type == MsgType::Ping) {
+                        return it;
+                    }
+                }
+                return send_queue_.end();
+            }
+            for (auto it = send_queue_.begin(); it != send_queue_.end(); ++it) {
+                if (it->droppable) {
+                    return it;
+                }
+            }
+            return send_queue_.end();
+        };
+
         if (send_queue_.size() >= kMaxSendQueueSize) {
             if (pkt.droppable) {
                 if (pkt.type == MsgType::Ping) {
                     return;
                 }
-                auto it = send_queue_.begin();
-                while (it != send_queue_.end() && !it->droppable) {
-                    ++it;
-                }
+                auto it = find_evictable(pkt.stroke_id >= 0);
                 if (it == send_queue_.end()) {
                     return;
                 }
                 send_queue_.erase(it);
             } else {
-                auto it = send_queue_.begin();
-                while (it != send_queue_.end() && !it->droppable) {
-                    ++it;
+                auto it = find_evictable(true);
+                if (it == send_queue_.end()) {
+                    it = find_evictable(false);
                 }
                 if (it != send_queue_.end()) {
                     send_queue_.erase(it);
@@ -162,11 +198,12 @@ void NetClient::EnqueuePacket(OutPacket pkt) {
     send_cv_.notify_one();
 }
 
-void NetClient::SendControlJson(const std::string& json, bool droppable) {
+void NetClient::SendControlJson(const std::string& json, bool droppable, int stroke_id) {
     OutPacket pkt;
     pkt.type = MsgType::Control;
     pkt.flags = 0;
     pkt.droppable = droppable;
+    pkt.stroke_id = stroke_id;
     pkt.timestamp_us = MonotonicNowUs();
     pkt.payload.assign(json.begin(), json.end());
     EnqueuePacket(std::move(pkt));
@@ -390,6 +427,12 @@ void NetClient::WriterLoop() {
             break;
         }
     }
+
+    {
+        std::lock_guard<std::mutex> lk(send_mutex_);
+        writer_done_ = true;
+    }
+    drain_cv_.notify_all();
 }
 
 void NetClient::ReaderLoop(std::string ip, std::string code) {

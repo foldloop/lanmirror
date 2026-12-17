@@ -6,11 +6,13 @@
 #endif
 
 #include "decoder.h"
+#include "keymap.h"
 #include "net.h"
 #include "protocol.h"
 #include "renderer.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -39,7 +41,7 @@ constexpr int IDC_CONNECT_BTN = 1003;
 constexpr int IDC_STATUS_LABEL = 1004;
 
 constexpr UINT_PTR IDT_STATS_1S = 1;
-constexpr UINT_PTR IDT_MOVE_FLUSH = 2;
+constexpr UINT_PTR IDT_MOVE_FLUSH_BASE = 10; // 10..19 for stroke ids 0..9
 
 constexpr int kConnectClientW = 420;
 constexpr int kConnectClientH = 260;
@@ -101,11 +103,11 @@ std::vector<std::wstring> ParseCmdLineArgs(const wchar_t* cmdline) {
     return args;
 }
 
-std::wstring GetIniPath() {
+std::wstring GetExeDirFilePath(const wchar_t* filename) {
     wchar_t buf[MAX_PATH]{};
     DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) {
-        return L"lanmirror.ini";
+        return filename;
     }
     std::wstring path(buf, n);
     size_t slash = path.find_last_of(L"\\/");
@@ -114,8 +116,18 @@ std::wstring GetIniPath() {
     } else {
         path.clear();
     }
-    path += L"lanmirror.ini";
+    path += filename;
     return path;
+}
+
+int WasdKeyIndex(UINT vk) {
+    switch (vk) {
+        case 'W': return 0;
+        case 'A': return 1;
+        case 'S': return 2;
+        case 'D': return 3;
+        default: return -1;
+    }
 }
 
 std::wstring TrimWide(std::wstring s) {
@@ -342,9 +354,19 @@ private:
     void HandleIncomingFrame();
     void ToggleFullscreen();
     void ExitFullscreen();
+    void EnterGameMode();
+    void ExitGameMode();
+    void ReleaseAllActiveStrokes();
     void UpdateTitleBar();
 
-    void SendStroke(const char* action, double nx, double ny);
+    void StartStroke(int id, double nx, double ny);
+    void MoveStroke(int id, double nx, double ny);
+    void EndStroke(int id, double nx, double ny);
+    void UpdateJoystickFromWasd();
+    void HandleGameKeyDown(UINT vk);
+    void HandleGameKeyUp(UINT vk);
+
+    void SendStroke(const char* action, int id, double nx, double ny);
     void SendSwipe(double x1, double y1, double x2, double y2, int duration_ms);
     void SendGlobalAction(const char* name);
     void SendTextAction(const std::string& text);
@@ -368,6 +390,10 @@ private:
     Mode mode_ = Mode::Connect;
     bool connecting_ = false;
     std::wstring ini_path_;
+    std::wstring keys_ini_path_;
+    GameKeyConfig game_cfg_;
+    bool game_mode_ = false;
+    bool wasd_down_[4]{};
 
     // Shared with network/decoder thread.
     std::mutex state_mu_;
@@ -400,14 +426,17 @@ private:
     LONG_PTR saved_ex_style_ = 0;
     RECT saved_rect_{};
 
-    // Mouse drag / throttle state.
-    bool dragging_ = false;
-    double last_nx_ = 0.5;
-    double last_ny_ = 0.5;
-    bool has_pending_move_ = false;
-    double pending_move_x_ = 0.0;
-    double pending_move_y_ = 0.0;
-    std::chrono::steady_clock::time_point last_move_sent_{};
+    // Per-id stroke drag / 60 Hz move throttle state (ids 0..9).
+    struct StrokeState {
+        bool active = false;
+        double last_x = 0.5;
+        double last_y = 0.5;
+        bool has_pending_move = false;
+        double pending_x = 0.0;
+        double pending_y = 0.0;
+        std::chrono::steady_clock::time_point last_sent{};
+    };
+    std::array<StrokeState, kMaxTouchIds> strokes_{};
 
     // Keyboard text buffering.
     std::string text_buffer_;
@@ -417,7 +446,9 @@ private:
 bool LanMirrorApp::Create(HINSTANCE hinst, const std::wstring& init_ip,
                           const std::wstring& init_code, bool auto_connect) {
     hinst_ = hinst;
-    ini_path_ = GetIniPath();
+    ini_path_ = GetExeDirFilePath(L"lanmirror.ini");
+    keys_ini_path_ = GetExeDirFilePath(L"lanmirror-keys.ini");
+    game_cfg_ = LoadGameKeyConfig(keys_ini_path_);
     bg_brush_ = GetSysColorBrush(COLOR_BTNFACE);
 
     WNDCLASSEXW wc{};
@@ -739,13 +770,8 @@ void LanMirrorApp::OnDisconnectedUi() {
     bool was_video = (mode_ == Mode::Video);
 
     KillTimer(hwnd_, IDT_STATS_1S);
-    KillTimer(hwnd_, IDT_MOVE_FLUSH);
-
-    if (dragging_) {
-        ReleaseCapture();
-        dragging_ = false;
-    }
-    has_pending_move_ = false;
+    game_mode_ = false;
+    ReleaseAllActiveStrokes();
     text_buffer_.clear();
     high_surrogate_ = 0;
 
@@ -920,6 +946,172 @@ void LanMirrorApp::ExitFullscreen() {
                  SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
 }
 
+void LanMirrorApp::EnterGameMode() {
+    if (mode_ != Mode::Video || game_mode_) return;
+    WriteDefaultGameKeyConfigIfMissing(keys_ini_path_);
+    game_mode_ = true;
+    text_buffer_.clear();
+    high_surrogate_ = 0;
+    for (bool& d : wasd_down_) d = false;
+    for (auto& kb : game_cfg_.keys) kb.pressed = false;
+    UpdateTitleBar();
+}
+
+void LanMirrorApp::ExitGameMode() {
+    if (!game_mode_) return;
+    game_mode_ = false;
+    ReleaseAllActiveStrokes();
+    UpdateTitleBar();
+}
+
+void LanMirrorApp::ReleaseAllActiveStrokes() {
+    if (strokes_[kMouseStrokeId].active && hwnd_ && GetCapture() == hwnd_) {
+        ReleaseCapture();
+    }
+    for (bool& d : wasd_down_) d = false;
+    for (auto& kb : game_cfg_.keys) kb.pressed = false;
+
+    for (int id = 0; id < kMaxTouchIds; ++id) {
+        if (strokes_[id].active) {
+            if (id == kJoystickStrokeId) {
+                EndStroke(id, game_cfg_.joy_cx, game_cfg_.joy_cy);
+            } else {
+                EndStroke(id, strokes_[id].last_x, strokes_[id].last_y);
+            }
+        } else {
+            strokes_[id].has_pending_move = false;
+            if (hwnd_) {
+                KillTimer(hwnd_, IDT_MOVE_FLUSH_BASE + id);
+            }
+        }
+    }
+}
+
+void LanMirrorApp::StartStroke(int id, double nx, double ny) {
+    if (id < 0 || id >= kMaxTouchIds) return;
+    StrokeState& st = strokes_[id];
+    st.active = true;
+    st.last_x = nx;
+    st.last_y = ny;
+    st.has_pending_move = false;
+    if (hwnd_) {
+        KillTimer(hwnd_, IDT_MOVE_FLUSH_BASE + id);
+    }
+    st.last_sent = std::chrono::steady_clock::now() - std::chrono::milliseconds(16);
+    SendStroke("stroke_start", id, nx, ny);
+}
+
+void LanMirrorApp::MoveStroke(int id, double nx, double ny) {
+    if (id < 0 || id >= kMaxTouchIds) return;
+    StrokeState& st = strokes_[id];
+    if (!st.active) return;
+
+    st.last_x = nx;
+    st.last_y = ny;
+    auto now = std::chrono::steady_clock::now();
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_sent).count();
+    if (elapsed_ms >= 16) {
+        st.has_pending_move = false;
+        if (hwnd_) {
+            KillTimer(hwnd_, IDT_MOVE_FLUSH_BASE + id);
+        }
+        SendStroke("stroke_move", id, nx, ny);
+        st.last_sent = now;
+    } else {
+        st.pending_x = nx;
+        st.pending_y = ny;
+        if (!st.has_pending_move && hwnd_) {
+            st.has_pending_move = true;
+            SetTimer(hwnd_, IDT_MOVE_FLUSH_BASE + id, 16, nullptr);
+        }
+    }
+}
+
+void LanMirrorApp::EndStroke(int id, double nx, double ny) {
+    if (id < 0 || id >= kMaxTouchIds) return;
+    StrokeState& st = strokes_[id];
+    if (!st.active) return;
+
+    st.active = false;
+    st.has_pending_move = false;
+    if (hwnd_) {
+        KillTimer(hwnd_, IDT_MOVE_FLUSH_BASE + id);
+    }
+    st.last_x = nx;
+    st.last_y = ny;
+    SendStroke("stroke_end", id, nx, ny);
+}
+
+void LanMirrorApp::UpdateJoystickFromWasd() {
+    bool any_down = wasd_down_[0] || wasd_down_[1] || wasd_down_[2] || wasd_down_[3];
+    if (!any_down) {
+        if (strokes_[kJoystickStrokeId].active) {
+            EndStroke(kJoystickStrokeId, game_cfg_.joy_cx, game_cfg_.joy_cy);
+        }
+        return;
+    }
+
+    int dx = (wasd_down_[3] ? 1 : 0) - (wasd_down_[1] ? 1 : 0);
+    int dy = (wasd_down_[2] ? 1 : 0) - (wasd_down_[0] ? 1 : 0);
+
+    double tx = game_cfg_.joy_cx;
+    double ty = game_cfg_.joy_cy;
+    if (dx != 0 || dy != 0) {
+        double len = std::hypot(static_cast<double>(dx), static_cast<double>(dy));
+        tx = std::clamp(game_cfg_.joy_cx + (static_cast<double>(dx) / len) * game_cfg_.joy_radius, 0.0, 1.0);
+        ty = std::clamp(game_cfg_.joy_cy + (static_cast<double>(dy) / len) * game_cfg_.joy_radius, 0.0, 1.0);
+    }
+
+    if (!strokes_[kJoystickStrokeId].active) {
+        StartStroke(kJoystickStrokeId, game_cfg_.joy_cx, game_cfg_.joy_cy);
+        if (tx != game_cfg_.joy_cx || ty != game_cfg_.joy_cy) {
+            MoveStroke(kJoystickStrokeId, tx, ty);
+        }
+    } else if (tx != strokes_[kJoystickStrokeId].last_x || ty != strokes_[kJoystickStrokeId].last_y) {
+        MoveStroke(kJoystickStrokeId, tx, ty);
+    }
+}
+
+void LanMirrorApp::HandleGameKeyDown(UINT vk) {
+    int widx = WasdKeyIndex(vk);
+    if (widx >= 0) {
+        if (!wasd_down_[widx]) {
+            wasd_down_[widx] = true;
+            UpdateJoystickFromWasd();
+        }
+        return;
+    }
+    for (auto& kb : game_cfg_.keys) {
+        if (kb.vk == vk) {
+            if (!kb.pressed) {
+                kb.pressed = true;
+                StartStroke(kb.id, kb.x, kb.y);
+            }
+            return;
+        }
+    }
+}
+
+void LanMirrorApp::HandleGameKeyUp(UINT vk) {
+    int widx = WasdKeyIndex(vk);
+    if (widx >= 0) {
+        if (wasd_down_[widx]) {
+            wasd_down_[widx] = false;
+            UpdateJoystickFromWasd();
+        }
+        return;
+    }
+    for (auto& kb : game_cfg_.keys) {
+        if (kb.vk == vk) {
+            if (kb.pressed) {
+                kb.pressed = false;
+                EndStroke(kb.id, kb.x, kb.y);
+            }
+            return;
+        }
+    }
+}
+
 void LanMirrorApp::UpdateTitleBar() {
     if (mode_ != Mode::Video) {
         SetWindowTextW(hwnd_, L"LanMirror");
@@ -929,33 +1121,34 @@ void LanMirrorApp::UpdateTitleBar() {
     int disp_w = video_w_ > 0 ? video_w_ : phone_w_;
     int disp_h = video_h_ > 0 ? video_h_ : phone_h_;
     double rtt = net_.GetLastRttMs();
+    const char* mode_tag = game_mode_ ? " [\xE6\xB8\xB8\xE6\x88\x8F\xE6\xA8\xA1\xE5\xBC\x8F]" : "";
 
-    char buf[256];
+    char buf[280];
     if (rtt >= 0.0) {
         std::snprintf(buf, sizeof(buf),
-                      "LanMirror - %s | %dx%d | %.0f fps | %.2f Mbps | %.1f ms",
-                      device_name_.c_str(), disp_w, disp_h,
+                      "LanMirror%s - %s | %dx%d | %.0f fps | %.2f Mbps | %.1f ms",
+                      mode_tag, device_name_.c_str(), disp_w, disp_h,
                       current_fps_, current_mbps_, rtt);
     } else {
         std::snprintf(buf, sizeof(buf),
-                      "LanMirror - %s | %dx%d | %.0f fps | %.2f Mbps | -- ms",
-                      device_name_.c_str(), disp_w, disp_h,
+                      "LanMirror%s - %s | %dx%d | %.0f fps | %.2f Mbps | -- ms",
+                      mode_tag, device_name_.c_str(), disp_w, disp_h,
                       current_fps_, current_mbps_);
     }
 
     std::string title = buf;
-    if (!text_buffer_.empty()) {
+    if (!game_mode_ && !text_buffer_.empty()) {
         title += " | Input: " + text_buffer_;
     }
     SetWindowTextW(hwnd_, Utf8ToUtf16(title).c_str());
 }
 
-void LanMirrorApp::SendStroke(const char* action, double nx, double ny) {
-    char buf[128];
-    std::snprintf(buf, sizeof(buf), "{\"action\":\"%s\",\"x\":%.4f,\"y\":%.4f}",
-                  action, nx, ny);
+void LanMirrorApp::SendStroke(const char* action, int id, double nx, double ny) {
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "{\"action\":\"%s\",\"id\":%d,\"x\":%.4f,\"y\":%.4f}",
+                  action, id, nx, ny);
     bool droppable = (std::strcmp(action, "stroke_move") == 0);
-    net_.SendControlJson(buf, droppable);
+    net_.SendControlJson(buf, droppable, id);
 }
 
 void LanMirrorApp::SendSwipe(double x1, double y1, double x2, double y2, int duration_ms) {
@@ -1101,12 +1294,16 @@ LRESULT LanMirrorApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 UpdateTitleBar();
                 return 0;
             }
-            if (wp == IDT_MOVE_FLUSH && mode_ == Mode::Video) {
-                KillTimer(hwnd_, IDT_MOVE_FLUSH);
-                if (dragging_ && has_pending_move_) {
-                    has_pending_move_ = false;
-                    SendStroke("stroke_move", pending_move_x_, pending_move_y_);
-                    last_move_sent_ = std::chrono::steady_clock::now();
+            if (wp >= IDT_MOVE_FLUSH_BASE &&
+                wp < IDT_MOVE_FLUSH_BASE + static_cast<UINT_PTR>(kMaxTouchIds) &&
+                mode_ == Mode::Video) {
+                int id = static_cast<int>(wp - IDT_MOVE_FLUSH_BASE);
+                KillTimer(hwnd_, wp);
+                StrokeState& st = strokes_[id];
+                if (st.active && st.has_pending_move) {
+                    st.has_pending_move = false;
+                    SendStroke("stroke_move", id, st.pending_x, st.pending_y);
+                    st.last_sent = std::chrono::steady_clock::now();
                 }
                 return 0;
             }
@@ -1120,12 +1317,7 @@ LRESULT LanMirrorApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 LetterboxRect lb = renderer_.CurrentLetterbox(phone_w_, phone_h_);
                 if (ClientToNormalized(GetXLParam(lp), GetYLParam(lp), lb, false, nx, ny)) {
                     SetCapture(hwnd_);
-                    dragging_ = true;
-                    has_pending_move_ = false;
-                    last_nx_ = nx;
-                    last_ny_ = ny;
-                    SendStroke("stroke_start", nx, ny);
-                    last_move_sent_ = std::chrono::steady_clock::now();
+                    StartStroke(kMouseStrokeId, nx, ny);
                 }
                 return 0;
             }
@@ -1133,27 +1325,13 @@ LRESULT LanMirrorApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_MOUSEMOVE: {
-            if (mode_ == Mode::Video && dragging_) {
+            if (mode_ == Mode::Video && strokes_[kMouseStrokeId].active) {
                 double nx = 0.0, ny = 0.0;
                 LetterboxRect lb = renderer_.CurrentLetterbox(phone_w_, phone_h_);
                 if (ClientToNormalized(GetXLParam(lp), GetYLParam(lp), lb, true, nx, ny)) {
-                    last_nx_ = nx;
-                    last_ny_ = ny;
-                    auto now = std::chrono::steady_clock::now();
-                    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        now - last_move_sent_).count();
-                    if (elapsed_ms >= 16) {
-                        has_pending_move_ = false;
-                        KillTimer(hwnd_, IDT_MOVE_FLUSH);
-                        SendStroke("stroke_move", nx, ny);
-                        last_move_sent_ = now;
-                    } else {
-                        pending_move_x_ = nx;
-                        pending_move_y_ = ny;
-                        if (!has_pending_move_) {
-                            has_pending_move_ = true;
-                            SetTimer(hwnd_, IDT_MOVE_FLUSH, 16, nullptr);
-                        }
+                    if (nx != strokes_[kMouseStrokeId].last_x ||
+                        ny != strokes_[kMouseStrokeId].last_y) {
+                        MoveStroke(kMouseStrokeId, nx, ny);
                     }
                 }
                 return 0;
@@ -1162,36 +1340,41 @@ LRESULT LanMirrorApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_LBUTTONUP: {
-            if (mode_ == Mode::Video && dragging_) {
-                dragging_ = false;
-                ReleaseCapture();
-                KillTimer(hwnd_, IDT_MOVE_FLUSH);
-                has_pending_move_ = false;
-
-                double nx = last_nx_, ny = last_ny_;
+            if (mode_ == Mode::Video && strokes_[kMouseStrokeId].active) {
+                double nx = strokes_[kMouseStrokeId].last_x;
+                double ny = strokes_[kMouseStrokeId].last_y;
                 LetterboxRect lb = renderer_.CurrentLetterbox(phone_w_, phone_h_);
                 ClientToNormalized(GetXLParam(lp), GetYLParam(lp), lb, true, nx, ny);
-                last_nx_ = nx;
-                last_ny_ = ny;
-                SendStroke("stroke_end", nx, ny);
+                EndStroke(kMouseStrokeId, nx, ny);
+                if (GetCapture() == hwnd_) {
+                    ReleaseCapture();
+                }
                 return 0;
             }
             break;
         }
 
         case WM_CAPTURECHANGED: {
-            if (mode_ == Mode::Video && dragging_ && reinterpret_cast<HWND>(lp) != hwnd_) {
-                dragging_ = false;
-                KillTimer(hwnd_, IDT_MOVE_FLUSH);
-                has_pending_move_ = false;
-                SendStroke("stroke_end", last_nx_, last_ny_);
+            if (mode_ == Mode::Video && strokes_[kMouseStrokeId].active &&
+                reinterpret_cast<HWND>(lp) != hwnd_) {
+                EndStroke(kMouseStrokeId,
+                          strokes_[kMouseStrokeId].last_x,
+                          strokes_[kMouseStrokeId].last_y);
                 return 0;
+            }
+            break;
+        }
+
+        case WM_KILLFOCUS: {
+            if (mode_ == Mode::Video && game_mode_) {
+                ReleaseAllActiveStrokes();
             }
             break;
         }
 
         case WM_RBUTTONDOWN: {
             if (mode_ == Mode::Video) {
+                if (game_mode_) return 0;
                 double nx = 0.0, ny = 0.0;
                 LetterboxRect lb = renderer_.CurrentLetterbox(phone_w_, phone_h_);
                 if (ClientToNormalized(GetXLParam(lp), GetYLParam(lp), lb, false, nx, ny)) {
@@ -1204,6 +1387,7 @@ LRESULT LanMirrorApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_MBUTTONDOWN: {
             if (mode_ == Mode::Video) {
+                if (game_mode_) return 0;
                 double nx = 0.0, ny = 0.0;
                 LetterboxRect lb = renderer_.CurrentLetterbox(phone_w_, phone_h_);
                 if (ClientToNormalized(GetXLParam(lp), GetYLParam(lp), lb, false, nx, ny)) {
@@ -1216,6 +1400,7 @@ LRESULT LanMirrorApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_MOUSEWHEEL: {
             if (mode_ == Mode::Video) {
+                if (game_mode_) return 0;
                 POINT pt{GetXLParam(lp), GetYLParam(lp)};
                 ScreenToClient(hwnd_, &pt);
                 double nx = 0.0, ny = 0.0;
@@ -1235,33 +1420,100 @@ LRESULT LanMirrorApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_KEYDOWN: {
             if (mode_ == Mode::Video) {
+                bool is_repeat = (lp & (1LL << 30)) != 0;
                 bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                if (wp == VK_F9) {
+                    if (!is_repeat) {
+                        if (game_mode_) {
+                            ExitGameMode();
+                        } else {
+                            EnterGameMode();
+                        }
+                    }
+                    return 0;
+                }
                 if (wp == VK_F11) {
-                    ToggleFullscreen();
+                    if (!is_repeat) {
+                        ToggleFullscreen();
+                    }
                     return 0;
                 }
-                if (wp == VK_ESCAPE && fullscreen_) {
-                    ExitFullscreen();
-                    return 0;
-                }
-                if (ctrl) {
-                    switch (wp) {
-                        case '1': net_.SendSetProfile("eco"); return 0;
-                        case '2': net_.SendSetProfile("balanced"); return 0;
-                        case '3': net_.SendSetProfile("smooth"); return 0;
-                        case 'B': SendGlobalAction("back"); return 0;
-                        case 'H': SendGlobalAction("home"); return 0;
-                        case 'R': SendGlobalAction("recents"); return 0;
-                        case 'V': SendClipboardText(); return 0;
-                        default: break;
+                if (wp == VK_ESCAPE) {
+                    if (!is_repeat) {
+                        if (game_mode_) {
+                            ExitGameMode();
+                            return 0;
+                        }
+                        if (fullscreen_) {
+                            ExitFullscreen();
+                            return 0;
+                        }
+                    }
+                    if (game_mode_ || fullscreen_) {
+                        return 0;
                     }
                 }
+                if (ctrl) {
+                    if (wp == '1' || wp == '2' || wp == '3') {
+                        if (!is_repeat) {
+                            if (wp == '1') net_.SendSetProfile("eco");
+                            else if (wp == '2') net_.SendSetProfile("balanced");
+                            else net_.SendSetProfile("smooth");
+                        }
+                        return 0;
+                    }
+                    if (!game_mode_) {
+                        switch (wp) {
+                            case 'B': SendGlobalAction("back"); return 0;
+                            case 'H': SendGlobalAction("home"); return 0;
+                            case 'R': SendGlobalAction("recents"); return 0;
+                            case 'V': SendClipboardText(); return 0;
+                            default: break;
+                        }
+                    }
+                }
+                if (game_mode_) {
+                    if (!is_repeat) {
+                        HandleGameKeyDown(static_cast<UINT>(wp));
+                    }
+                    return 0;
+                }
+            }
+            break;
+        }
+
+        case WM_KEYUP: {
+            if (mode_ == Mode::Video && game_mode_) {
+                HandleGameKeyUp(static_cast<UINT>(wp));
+                return 0;
+            }
+            break;
+        }
+
+        case WM_SYSKEYDOWN: {
+            if (mode_ == Mode::Video && game_mode_ && (lp & (1LL << 29)) == 0) {
+                bool is_repeat = (lp & (1LL << 30)) != 0;
+                if (!is_repeat) {
+                    HandleGameKeyDown(static_cast<UINT>(wp));
+                }
+                return 0;
+            }
+            break;
+        }
+
+        case WM_SYSKEYUP: {
+            if (mode_ == Mode::Video && game_mode_) {
+                HandleGameKeyUp(static_cast<UINT>(wp));
+                return 0;
             }
             break;
         }
 
         case WM_CHAR: {
             if (mode_ == Mode::Video) {
+                if (game_mode_) {
+                    return 0;
+                }
                 if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
                     return 0;
                 }
@@ -1311,7 +1563,8 @@ LRESULT LanMirrorApp::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DESTROY:
             KillTimer(hwnd_, IDT_STATS_1S);
-            KillTimer(hwnd_, IDT_MOVE_FLUSH);
+            game_mode_ = false;
+            ReleaseAllActiveStrokes();
             net_.Stop();
             StopDecodeThread();
             mailbox_.Clear();

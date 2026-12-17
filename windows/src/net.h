@@ -39,7 +39,7 @@ public:
     double GetLastRttMs() const { return last_rtt_ms_.load(std::memory_order_acquire); }
     uint64_t ExchangeRxBytes() { return rx_bytes_.exchange(0, std::memory_order_acq_rel); }
 
-    void SendControlJson(const std::string& json, bool droppable = false);
+    void SendControlJson(const std::string& json, bool droppable = false, int stroke_id = -1);
     void SendSetProfile(const std::string& profile);
     void SendRequestKeyframe();
     void SendPing();
@@ -49,6 +49,7 @@ private:
         MsgType type;
         uint8_t flags = 0;
         bool droppable = false;
+        int stroke_id = -1;
         uint64_t timestamp_us = 0;
         std::vector<uint8_t> payload;
     };
@@ -75,8 +76,10 @@ private:
     std::mutex send_mutex_;
     std::condition_variable send_cv_;
     std::condition_variable space_cv_;
+    std::condition_variable drain_cv_;
     std::deque<OutPacket> send_queue_;
     bool writer_stop_ = false;
+    bool writer_done_ = false;
 
     std::thread reader_thread_;
     std::thread writer_thread_;
