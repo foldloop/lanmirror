@@ -15,7 +15,7 @@
 
 namespace lanmirror {
 
-inline constexpr const char* kAppVersion = "0.3.0";
+inline constexpr const char* kAppVersion = "0.3.1";
 inline constexpr int kAppVersionMajor = 0;
 inline constexpr int kAppVersionMinor = 3;
 inline constexpr int kAppVersionPatch = 0;
@@ -137,14 +137,14 @@ inline bool FetchLatestReleaseSync(UpdateInfo& out) {
 
     update_detail::ScopedWinHttp session;
     session.handle = WinHttpOpen(
-        L"LanMirror/0.3.0",
+        L"LanMirror/0.3.1",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
         0);
     if (!session.handle) {
         session.handle = WinHttpOpen(
-            L"LanMirror/0.3.0",
+            L"LanMirror/0.3.1",
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS,

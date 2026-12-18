@@ -4,9 +4,13 @@ import android.accessibilityservice.*;
 import android.content.*;
 import android.content.ClipData;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.DisplayMetrics;
+import android.util.Log;
+import android.view.WindowManager;
 import android.view.accessibility.*;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -28,15 +32,57 @@ public final class MirrorAccessibilityService extends AccessibilityService {
         Finger(float x, float y) { this.x = x; this.y = y; }
     }
 
-    @Override protected void onServiceConnected(){instance=this;refreshScale();}
+    @Override protected void onServiceConnected(){
+        try {
+            super.onServiceConnected();
+            instance=this;
+            refreshScale();
+        } catch(Throwable failure) {
+            Log.e("LanMirror","Accessibility initialization failed",failure);
+        }
+    }
+    @Override public boolean onUnbind(Intent intent){
+        if(instance==this)instance=null;
+        return super.onUnbind(intent);
+    }
     @Override public void onAccessibilityEvent(AccessibilityEvent event){}
     @Override public void onInterrupt(){main.post(this::resetStroke);}
-    @Override public void onDestroy(){instance=null;main.post(this::resetStroke);super.onDestroy();}
-    private void refreshScale(){android.util.DisplayMetrics m=new android.util.DisplayMetrics();((android.view.WindowManager)getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(m);scaleX=m.widthPixels;scaleY=m.heightPixels;}
+    @Override public void onDestroy(){if(instance==this)instance=null;main.post(this::resetStroke);super.onDestroy();}
+    private void refreshScale(){
+        try {
+            if(Build.VERSION.SDK_INT>=30){
+                WindowManager manager=getSystemService(WindowManager.class);
+                if(manager!=null){
+                    Rect bounds=manager.getCurrentWindowMetrics().getBounds();
+                    if(bounds.width()>0 && bounds.height()>0){
+                        scaleX=bounds.width();
+                        scaleY=bounds.height();
+                        return;
+                    }
+                }
+            }
+        } catch(Throwable failure) {
+            Log.w("LanMirror","Window metrics unavailable; using resources",failure);
+        }
+        try {
+            DisplayMetrics metrics=getResources().getDisplayMetrics();
+            if(metrics.widthPixels>0 && metrics.heightPixels>0){
+                scaleX=metrics.widthPixels;
+                scaleY=metrics.heightPixels;
+            }
+        } catch(Throwable failure) {
+            Log.w("LanMirror","Resource display metrics unavailable",failure);
+        }
+    }
     private float x(JSONObject o,String key)throws Exception{return (float)Math.max(0,Math.min(1,o.getDouble(key)))*scaleX;}
     private float y(JSONObject o,String key)throws Exception{return (float)Math.max(0,Math.min(1,o.getDouble(key)))*scaleY;}
     public static void dispatch(JSONObject command){MirrorAccessibilityService service=instance;if(service!=null)service.main.post(()->{try{service.handle(command);}catch(Exception e){android.util.Log.d("LanMirror","Accessibility command failed",e);}});}
-    private void handle(JSONObject o)throws Exception{refreshScale();String action=o.optString("action");switch(action){
+    private void handle(JSONObject o)throws Exception{String action=o.optString("action");
+        if(!action.equals("global") && !action.equals("text") && !action.equals("key")){
+            refreshScale();
+            if(scaleX<=0 || scaleY<=0)return;
+        }
+        switch(action){
         case "tap":case "long_press": {if(!hasActiveStroke()){Path p=new Path();p.moveTo(x(o,"x"),y(o,"y"));long duration=action.equals("tap")?60:Math.max(100,o.optLong("durationMs",600));dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(p,0,duration)).build(),null,null);}break;}
         case "swipe": {if(!hasActiveStroke()){Path p=new Path();p.moveTo(x(o,"x1"),y(o,"y1"));p.lineTo(x(o,"x2"),y(o,"y2"));dispatchGesture(new GestureDescription.Builder().addStroke(new GestureDescription.StrokeDescription(p,0,Math.max(1,o.optLong("durationMs",300)))).build(),null,null);}break;}
         case "stroke_start": startStroke(o.optInt("id",0),x(o,"x"),y(o,"y"));break;

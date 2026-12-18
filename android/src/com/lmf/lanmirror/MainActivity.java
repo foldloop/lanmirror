@@ -26,7 +26,8 @@ import org.json.JSONObject;
 public final class MainActivity extends Activity {
     private static volatile MainActivity visible;
     private TextView status, ip, code, accessibility, update;
-    private Button toggle;
+    private Button toggle, access;
+    private TextView accessHelp;
     private RadioGroup profiles;
     private boolean waitingProjection;
     private final android.os.Handler uiHandler=new android.os.Handler(android.os.Looper.getMainLooper());
@@ -45,8 +46,16 @@ public final class MainActivity extends Activity {
         ip=text("手机 IP：获取中…",18,false);root.addView(ip,matchWrap());
         TextView codeLabel=text("配对码",16,false);codeLabel.setPadding(0,dp(22),0,0);root.addView(codeLabel,matchWrap());
         code=text("------",44,true);root.addView(code,matchWrap());
-        Button access=new Button(this);access.setText("开启无障碍");root.addView(access,matchWrap());access.setOnClickListener(v->startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
         accessibility=text("无障碍服务：未开启",16,false);accessibility.setPadding(0,dp(4),0,dp(12));root.addView(accessibility,matchWrap());
+        access=new Button(this);access.setText("前往无障碍设置");root.addView(access,matchWrap());
+        access.setOnClickListener(view->{
+            try{startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));}
+            catch(ActivityNotFoundException | SecurityException failure){
+                Toast.makeText(this,"请手动打开系统设置 → 无障碍 → LanMirror 局域投屏",Toast.LENGTH_LONG).show();
+            }
+        });
+        accessHelp=text("仅电脑反控需要开启「LanMirror 局域投屏」。小米/红米若无法开启或开关自动关闭，请在应用信息中选择「允许受限设置」（如有），并允许自启动，然后重试。",15,false);
+        root.addView(accessHelp,matchWrap());
         TextView quality=text("画质档位",18,true);quality.setPadding(0,dp(12),0,dp(6));root.addView(quality,matchWrap());
         profiles=new RadioGroup(this);profiles.setOrientation(RadioGroup.VERTICAL);String[] labels={"eco（省流量）","balanced（均衡，默认）","smooth（高帧率）"};String[] ids={"eco","balanced","smooth"};String selected=getSharedPreferences("settings",MODE_PRIVATE).getString("profile","balanced");
         for(int i=0;i<3;i++){RadioButton r=new RadioButton(this);r.setId(100+i);r.setText(labels[i]);r.setTextColor(Color.WHITE);profiles.addView(r);if(ids[i].equals(selected))r.setChecked(true);}
@@ -105,7 +114,27 @@ public final class MainActivity extends Activity {
     @Override protected void onPause(){uiHandler.removeCallbacks(refreshTask);super.onPause();}
     static void refreshVisible(){MainActivity activity=visible;if(activity!=null)activity.runOnUiThread(activity::refresh);}
     @Override protected void onDestroy(){if(visible==this)visible=null;super.onDestroy();}
-    private void refresh(){if(status==null)return;boolean active=MirrorService.running;status.setText(active?"状态：正在投屏":"状态："+(waitingProjection?"等待系统授权":"未启动"));ip.setText("手机 IP："+localIp());code.setText(active?MirrorService.pairingCode:"------");toggle.setText(active?"停止投屏":"开始投屏");boolean enabled=MirrorAccessibilityService.instance!=null;accessibility.setText("无障碍服务："+(enabled?"已开启":"未开启"));}
+    private void refresh(){if(status==null)return;boolean active=MirrorService.running;status.setText(active?"状态：正在投屏":"状态："+(waitingProjection?"等待系统授权":"未启动"));ip.setText("手机 IP："+localIp());code.setText(active?MirrorService.pairingCode:"------");toggle.setText(active?"停止投屏":"开始投屏");refreshAccessibility();}
+    private void refreshAccessibility(){
+        boolean connected=MirrorAccessibilityService.instance!=null;
+        accessibility.setText("无障碍服务："+(connected?"已开启，已连接":accessibilitySetting()));
+        access.setVisibility(connected?View.GONE:View.VISIBLE);
+        accessHelp.setVisibility(connected?View.GONE:View.VISIBLE);
+    }
+    private String accessibilitySetting(){
+        try{
+            String enabled=Settings.Secure.getString(getContentResolver(),Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            ComponentName target=new ComponentName(this,MirrorAccessibilityService.class);
+            if(enabled!=null){
+                for(String entry:enabled.split(":")){
+                    if(target.equals(ComponentName.unflattenFromString(entry)))return "已开启，服务未连接";
+                }
+            }
+            return "未开启";
+        }catch(RuntimeException failure){
+            return "无法读取开关状态，服务未连接";
+        }
+    }
     private String localIp(){try{Enumeration<NetworkInterface> interfaces=NetworkInterface.getNetworkInterfaces();List<NetworkInterface> ordered=Collections.list(interfaces);Collections.sort(ordered,(a,b)->Boolean.compare(!a.getName().startsWith("wlan"),!b.getName().startsWith("wlan")));for(NetworkInterface n:ordered){Enumeration<InetAddress> addresses=n.getInetAddresses();while(addresses.hasMoreElements()){InetAddress a=addresses.nextElement();if(!a.isLoopbackAddress()&&a instanceof Inet4Address)return a.getHostAddress();}}}catch(Exception e){android.util.Log.d("LanMirror","IP lookup failed",e);}return "不可用";}
     private TextView text(String s,int size,boolean bold){TextView t=new TextView(this);t.setText(s);t.setTextColor(Color.WHITE);t.setTextSize(size);if(bold)t.setTypeface(null,1);return t;}
     private LinearLayout.LayoutParams matchWrap(){return new LinearLayout.LayoutParams(-1,-2);}
